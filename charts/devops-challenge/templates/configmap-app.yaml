@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "devops-challenge.fullname" . }}-config
+  namespace: {{ include "devops-challenge.namespace" . }}
+  labels:
+    {{- include "devops-challenge.labels" . | nindent 4 }}
+data:
+  NODE_ENV: {{ .Values.app.nodeEnv | quote }}

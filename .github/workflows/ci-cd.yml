@@ -1,0 +1,229 @@
+name: ci-cd
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - "feature/**"
+      - "feat/**"
+      - "fix/**"
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  CHART_PATH: charts/devops-challenge
+  RELEASE_NAME: moonpay
+  K8S_NAMESPACE: moonpay
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  ci:
+    name: lint-build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint sources
+        run: pnpm exec next lint
+
+      - name: Build app
+        env:
+          POSTGRES_PRISMA_URL: postgresql://postgres:postgres@localhost:5432/currencies?schema=public
+        run: pnpm build
+
+      - name: Helm lint
+        uses: azure/setup-helm@v4
+
+      - name: Run helm lint command
+        run: helm lint $CHART_PATH
+
+  build-and-push:
+    name: build-and-push-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: ci
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+      image_uri: ${{ steps.image.outputs.image_uri }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata and semantic tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}},value=${{ github.ref_name }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push container
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Resolve canonical image for deployment
+        id: image
+        run: |
+          IMAGE_URI=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+
+  e2e-kind:
+    name: e2e-kind-helm
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    needs: build-and-push
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install kind
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: moonpay-ci
+          wait: 120s
+
+      - name: Start local registry in runner
+        run: |
+          docker run -d --restart=always -p "5001:5000" --name kind-registry registry:2
+
+      - name: Connect registry to kind network
+        run: |
+          docker network connect "kind" "kind-registry" || true
+
+      - name: Configure kind nodes to trust local registry
+        run: |
+          for node in $(kind get nodes --name moonpay-ci); do
+            docker exec "$node" mkdir -p /etc/containerd/certs.d/localhost:5001
+            cat <<EOF | docker exec -i "$node" tee /etc/containerd/certs.d/localhost:5001/hosts.toml
+          [host."http://kind-registry:5000"]
+          EOF
+          done
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/kind/main/site/static/examples/kind-with-registry.yaml
+
+      - name: Pull and retag built image into local registry
+        env:
+          SOURCE_IMAGE: ${{ needs.build-and-push.outputs.image_uri }}
+        run: |
+          docker pull "$SOURCE_IMAGE"
+          docker tag "$SOURCE_IMAGE" localhost:5001/devops-challenge:${{ github.sha }}
+          docker push localhost:5001/devops-challenge:${{ github.sha }}
+
+      - name: Deploy with Helm
+        run: |
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
+            --namespace "$K8S_NAMESPACE" \
+            --create-namespace \
+            --set image.repository=localhost:5001/devops-challenge \
+            --set image.tag=${{ github.sha }} \
+            --set app.service.type=ClusterIP
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/${RELEASE_NAME}-devops-challenge -n "$K8S_NAMESPACE" --timeout=180s
+
+      - name: Port-forward services
+        run: |
+          kubectl port-forward -n "$K8S_NAMESPACE" svc/${RELEASE_NAME}-devops-challenge 3000:3000 >/tmp/port-forward.log 2>&1 &
+          kubectl port-forward -n "$K8S_NAMESPACE" svc/${RELEASE_NAME}-devops-challenge-postgres 5432:5432 >/tmp/port-forward-db.log 2>&1 &
+          sleep 8
+
+      - name: Install PostgreSQL client
+        run: |
+          apt-get update && apt-get install -y postgresql-client
+
+      - name: Verify database is seeded with currencies
+        run: |
+          psql -h 127.0.0.1 -U postgres -d currencies -c "SELECT * FROM currencies;" 2>&1 | grep -i bitcoin
+
+      - name: Verify application responds with crypto prices
+        run: |
+          RESPONSE=$(curl -fsS http://127.0.0.1:3000)
+          echo "$RESPONSE" | grep -q "Bitcoin" && echo "✓ Bitcoin found in response"
+          echo "$RESPONSE" | grep -q "Dogecoin" && echo "✓ Dogecoin found in response"
+          echo "$RESPONSE" | grep -q "Ethereum" && echo "✓ Ethereum found in response"
+
+  cd:
+    name: helm-cd
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs:
+      - build-and-push
+      - e2e-kind
+    environment:
+      name: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "$KUBE_CONFIG_DATA" | base64 --decode > "$HOME/.kube/config"
+
+      - name: Deploy to Kubernetes with Helm
+        run: |
+          helm upgrade --install "$RELEASE_NAME" "$CHART_PATH" \
+            --namespace "$K8S_NAMESPACE" \
+            --create-namespace \
+            --set image.repository=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }} \
+            --set image.tag=${{ needs.build-and-push.outputs.image_tag }}
+
+      - name: Confirm deployment
+        run: kubectl get pods -n "$K8S_NAMESPACE"

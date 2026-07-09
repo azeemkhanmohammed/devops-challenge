@@ -1,0 +1,23 @@
+{{- if .Values.postgres.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "devops-challenge.fullname" . }}-postgres
+  namespace: {{ include "devops-challenge.namespace" . }}
+  labels:
+    {{- include "devops-challenge.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  {{- if .Values.postgres.headless }}
+  clusterIP: None
+  {{- end }}
+  type: ClusterIP
+  selector:
+    {{- include "devops-challenge.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+  ports:
+    - name: postgres
+      protocol: TCP
+      port: 5432
+      targetPort: postgres
+{{- end }}

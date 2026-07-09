@@ -1,0 +1,49 @@
+{{- if .Values.migrationJob.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "devops-challenge.fullname" . }}-db-migrate
+  namespace: {{ include "devops-challenge.namespace" . }}
+  labels:
+    {{- include "devops-challenge.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrationJob.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- include "devops-challenge.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      {{- if .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:17-alpine
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until pg_isready -h {{ include "devops-challenge.postgresHost" . }} -U {{ .Values.postgres.auth.username }}; do
+                echo "Waiting for postgres..."
+                sleep 2
+              done
+              echo "Postgres is ready."
+      containers:
+        - name: prisma-migrate
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: /app
+          env:
+            - name: POSTGRES_PRISMA_URL
+              value: {{ include "devops-challenge.databaseUrl" . | quote }}
+          command:
+            - node_modules/.bin/prisma
+            - migrate
+            - deploy
+{{- end }}

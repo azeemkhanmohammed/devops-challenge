@@ -1,0 +1,8 @@
+1. Get release status:
+   kubectl get pods -n {{ include "devops-challenge.namespace" . }} -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Port-forward service:
+   kubectl port-forward -n {{ include "devops-challenge.namespace" . }} svc/{{ include "devops-challenge.fullname" . }} {{ .Values.app.service.port }}:{{ .Values.app.service.port }}
+
+3. Open application:
+   http://127.0.0.1:{{ .Values.app.service.port }}

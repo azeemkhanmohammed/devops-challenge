@@ -1,0 +1,92 @@
+nameOverride: ""
+fullnameOverride: ""
+
+namespaceOverride: ""
+
+image:
+  repository: ghcr.io/moonpay/devops-challenge
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+
+app:
+  replicaCount: 2
+  nodeEnv: production
+  service:
+    type: ClusterIP
+    port: 3000
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1001
+    fsGroup: 1001
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    runAsNonRoot: true
+    runAsUser: 1001
+    capabilities:
+      drop:
+        - ALL
+  livenessProbe:
+    enabled: true
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readinessProbe:
+    enabled: true
+    initialDelaySeconds: 20
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: app.kubernetes.io/name
+                  operator: In
+                  values:
+                    - devops-challenge
+            topologyKey: kubernetes.io/hostname
+
+postgres:
+  enabled: true
+  headless: true
+  image: postgres:17-alpine
+  auth:
+    username: postgres
+    password: postgres
+    database: currencies
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+migrationJob:
+  enabled: false
+  backoffLimit: 3
+
+networkPolicy:
+  enabled: true
+
+externalDatabase:
+  enabled: false
+  url: ""
